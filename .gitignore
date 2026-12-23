@@ -1,0 +1,10 @@
+.venv/
+.pio/
+build/
+__pycache__/
+sdkconfig.*
+!sdkconfig.defaults
+managed_components/
+runner/report-*.json
+*.mkv
+pio-*.log
