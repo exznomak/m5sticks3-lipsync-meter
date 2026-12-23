@@ -4,8 +4,6 @@ Measures how far apart picture and sound are on your TV and soundbar or receiver
 
 An [M5StickS3](https://docs.m5stack.com/en/core/StickS3) with a small light sensor sits at the TV. Kodi plays test clips with a white flash and a beep that belong together. The stick sees the flash, hears the beep and reports the time between them in milliseconds. A script then proposes one audio offset for each combination of picture and sound format (SDR, HDR10, Dolby Vision; AC3, E-AC3, DTS, DTS-HD MA, TrueHD), because many devices delay each one differently.
 
-> **Status: not yet tested on real hardware.** The firmware compiles and the timing code and script pass their tests with simulated sensors and a simulated Kodi. The first run on a real stick is still to come. Compare your first results with your own eyes and ears before you trust them, and please [open an issue](../../issues) with what you find.
-
 > **Warning: bright flashes.** Each clip flashes the whole screen white 12 times, about once every 2 seconds, and a full test plays many clips. Do not watch if you are sensitive to flashing light.
 
 ## Shopping list
