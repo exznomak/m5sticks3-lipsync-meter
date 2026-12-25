@@ -13,7 +13,7 @@ static int fails = 0;
 struct Sim {
   double delay_ms = 0, mic_noise = 25, light_noise = 6, amp = 4000, contrast = 1500;
   double flicker = 0, reflect = 0, rise_us = 300, isr_late_us = 60, light_rate_err = 0.004, ambient = 3000;
-  double spikes = 0; bool falling = true; unsigned seed = 1; int events = 12;
+  double spikes = 0, step = 0; bool falling = true; unsigned seed = 1; int events = 12;
 };
 struct Res { std::vector<float> d; float med = 0, mad = 0; double jitter = 0, hz = 0; };
 
@@ -49,12 +49,13 @@ static Res run(const Sim& s) {
       for (int k = 0; k < 240; k++) { Onset o; if (am.push(ab[k], &o) && pr.sound(ac.time_us(o.index), &dd)) r.d.push_back(float(dd / 1000)); }
     } else {
       for (int k = 0; k < 200; k++) {
-        double t = l0 + (li + k) / lfs, on = 0;
+        double t = l0 + (li + k) / lfs, on = 0, moved = 0;
         for (int e = 0; e < s.events; e++) {
           double u = t - (T0 + e * P);
+          if (u > 0.3) moved += s.step;  // the dark level is a little different after each flash
           if (u >= -s.rise_us / 2e6 && u < 0.167) on = fmin(1, (u + s.rise_us / 2e6) / (s.rise_us / 1e6));
         }
-        double v = s.ambient + s.light_noise * N(g) + s.flicker * sin(2 * M_PI * 120 * t) + (s.falling ? -1 : 1) * s.contrast * on;
+        double v = s.ambient + moved + s.light_noise * N(g) + s.flicker * sin(2 * M_PI * 120 * t) + (s.falling ? -1 : 1) * s.contrast * on;
         lb[k] = float(fmax(0, fmin(4095, floor(v))));
       }
       li += 200; lc.push(li, int64_t(tl * 1e6 + late()));
@@ -81,6 +82,8 @@ int main() {
   add("rising light output", 0.3, 0.1, [](Sim& s) { s.falling = false; s.ambient = 300; });
   add("dim flash", 0.3, 0.2, [](Sim& s) { s.contrast = 250; });
   add("very dim flash", 0.4, 0.4, [](Sim& s) { s.contrast = 60; s.light_noise = 8; });
+  add("weakest flash", 0.5, 0.5, [](Sim& s) { s.contrast = 8; s.light_noise = 4; });
+  add("dark level moves", 0.5, 0.5, [](Sim& s) { s.contrast = 60; s.light_noise = 4; s.step = 10; });
   add("slow sensor (2 ms)", 0.4, 0.1, [](Sim& s) { s.rise_us = 2000; });
   add("late interrupts", 0.3, 0.1, [](Sim& s) { s.isr_late_us = 400; });
   const size_t named = cs.size();

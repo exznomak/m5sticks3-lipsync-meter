@@ -121,16 +121,18 @@ Then leave out `--only 09` to test everything.
 | `--user` | Kodi's web user name, if it is not `kodi` |
 | `--clip-dir` | The folder with the clips, written **the way Kodi sees it** |
 | `--only 01,03` | Only these clips. Use it to leave out formats that your devices do not support. |
+| `--quick` | End each play after 7 steady beeps. Faster, but it misses a delay change later in the clip. |
 | `--seat-m 2.5` | How many metres farther your seat is from the soundbar than the stick. Sound needs 2.9 ms per metre. |
 | `--ssh kodibox` | Kodi is on another Linux machine and you use the add-on: read its saved offsets over SSH |
 
 Every clip plays 3 to 7 times in mixed order. The script does not start while Kodi is playing something, and if someone starts a film during the test, it ends and leaves the film alone.
 
-**Nothing is saved in this step.** You get a table and a `report-….json`:
+**Nothing is saved in this step.** You get a table and a `report-….json`. The report is written after every play, so a test that ends early keeps its results.
 
 - **late**: what is left to correct, in ms. Positive means the sound is late, negative means it is early.
 - **new**: the proposed offset. Positive makes the sound play earlier.
-- **UNSTABLE**: the plays differ by more than 25 ms, so no single offset is right and none is proposed.
+- **VARIES**: the plays differ by more than 25 ms. The middle is proposed, but single plays can still be off by that much.
+- **MOVED**: the delay changed during a clip. The value at the end of the clip is used.
 
 ## 7. Save the offsets
 
@@ -157,11 +159,13 @@ To undo it, disable the add-on, copy the backup over `offsets.json`, and enable 
 | Light: `at zero: wiring, or too bright` | Check `VCC`, and keep strong light off the sensor |
 | Light: `unsteady light, shade the sensor` | A lamp flickers. Shade the sensor or switch the lamp off. |
 | Mic: `room too loud` | Wait for quiet: fan, air conditioner, talking |
-| `no readings (0 flashes seen)` | The sensor does not see the picture. Move it, or raise the TV brightness. |
-| `no readings (12 flashes seen)` | The microphone does not hear the beeps. Raise the volume or move the stick. |
+| `WEAK FLASH` | The flash is close to the smallest one the sensor can see. Move the sensor closer, raise the TV brightness, and switch off flickering lamps. |
+| `no readings (0 flashes seen, …)` | The sensor does not see the picture. Move it, or raise the TV brightness. |
+| `no readings (12 flashes seen, 0 beeps heard)` | The microphone does not hear the beeps. Raise the volume or move the stick. |
 | `Kodi decoded the sound itself (no passthrough)` | Turn on passthrough for that format |
 | `Kodi reports …, expected …` | The device did not play the clip in its real format, for example no Dolby Vision |
 | `Kodi used … ms, profile says … ms` | Kodi remembers another audio offset for that clip: set it back during playback. If you use the add-on on another machine, add `--ssh`. |
+| `Kodi failed three times in a row` | Kodi is off or not reachable. The report keeps what was measured before. |
 | `HTTP Error 401` | Wrong Kodi user name or password |
 
 ## Limits

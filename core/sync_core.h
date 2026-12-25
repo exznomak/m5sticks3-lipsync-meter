@@ -103,14 +103,15 @@ struct OnsetConfig {
   float peak_ms;       // look this long after the trigger for the peak
   float hold_ms;       // ignore everything this long after an edge
   float rearm_ms;      // must stay quiet this long before the next edge
-  int smooth;          // average this many samples (1 = off, 16 at most); the shift is corrected
+  int smooth;          // average this many samples (1 = off, 64 at most); the shift is corrected
 };
 
 inline OnsetConfig mic_config(float fs) {
   return {fs, true, 400.f, 60.f, 8.f, 0.30f, 4.f, 700.f, 150.f, 1};
 }
+// A photodiode board may move only a few ADC steps in a dim picture: average 1.6 ms so those still count.
 inline OnsetConfig light_config(float fs) {
-  return {fs, false, 0.f, 18.f, 6.f, 0.50f, 6.f, 400.f, 100.f, 8};
+  return {fs, false, 0.f, 4.f, 6.f, 0.50f, 6.f, 400.f, 100.f, 64};
 }
 
 // Finds the start of a beep or a flash. The trigger is only a coarse alarm; the
@@ -199,8 +200,9 @@ class OnsetDetector {
         return true;
       case kHold:
         if (now < until_) return false;
-        // The light baseline may have moved for good (room light switched).
-        if (!c_.highpass && now > until_ + uint64_t(c_.fs)) { reset(i_); return false; }
+        // The light baseline may have moved for good (room light switched). Learn it again soon enough
+        // to be ready for the next flash.
+        if (!c_.highpass && now > until_ + uint64_t(0.4f * c_.fs)) { reset(i_); return false; }
         if (level > thr) { quiet_ = 0; if (c_.highpass) noise_ += (level - noise_) * noise_a_ * 0.1f; return false; }
         if (++quiet_ > rearm_) { quiet_ = 0; state_ = kArmed; }
         return false;
@@ -245,7 +247,7 @@ class OnsetDetector {
   bool primed_;
   State state_;
   float hist_[kHist];
-  float box_[16], sum_ = 0;
+  float box_[64], sum_ = 0;
 };
 
 // Joins each flash with the nearest beep.

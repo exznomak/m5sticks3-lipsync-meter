@@ -1,5 +1,5 @@
 """Runner tests with a pretend Kodi and stick. Nothing here touches a real Kodi."""
-import json, pathlib, random, sys, tempfile, types, unittest
+import json, pathlib, queue, random, sys, tempfile, types, unittest, urllib.error
 from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "runner"))
@@ -54,6 +54,28 @@ class Stats(unittest.TestCase):
         self.assertEqual(L.Kodi("h:1", "kodi", "pw").headers["Authorization"], "Basic a29kaTpwdw==")
         self.assertNotIn("Authorization", L.Kodi("h:1").headers)
 
+    def test_jump_during_the_clip_is_reported(self):
+        flat = [0.0] * N
+        for late in (4, 5, 6):                                # the last beeps come 50 ms later
+            r = L.play_result([(t, d + 50 * (k >= N - late)) for k, (t, d) in enumerate(events(10, flat))], flat, FPS, PER)
+            self.assertTrue(r["moved"]); self.assertAlmostEqual(r["ms"], 60, delta=1); self.assertAlmostEqual(r["drift"], 50, delta=1)
+        r = L.play_result([(t, d - 10 * k) for k, (t, d) in enumerate(events(-80, flat))], flat, FPS, PER)
+        self.assertTrue(r["moved"])                           # slow drift
+
+    def test_steady_play_is_not_called_moved(self):
+        for drop in ((), (3, 4, 7), (0, 1)):
+            self.assertFalse(L.play_result(events(50, self.truth, drop=drop), self.truth, FPS, PER)["moved"])
+        e = events(50, self.truth); e[5] = (e[5][0], 300); e[9] = (e[9][0], -200)
+        self.assertFalse(L.play_result(e, self.truth, FPS, PER)["moved"])
+
+    def test_quick_ends_only_when_steady(self):
+        e = events(50, self.truth)
+        self.assertFalse(L.settled(e[:6], self.truth, P))
+        self.assertTrue(L.settled(e[:7], self.truth, P))
+        self.assertAlmostEqual(L.play_result(e[:7], self.truth, FPS, PER, cut_short=True)["ms"], 50, delta=0.5)
+        e[5] = (e[5][0], e[5][1] + 30)
+        self.assertFalse(L.settled(e[:7], self.truth, P))
+
     def test_too_few(self):
         self.assertIsNone(L.play_result(events(50, self.truth)[:4], self.truth, FPS, PER))
 
@@ -80,6 +102,7 @@ class Stats(unittest.TestCase):
 class FakeStick:
     def __init__(s): s.q = __import__("queue").Queue(); s.shown = []; s.ok = True
     def ask(s, cmd, ev, t):
+        s.q.queue.clear()                                     # like the real one
         if cmd == "baseline":
             return dict(ev=ev, ok=s.ok, calibrated=True, mic="ok", light="ok" if s.ok else "not connected", mic_noise=9.0, mic_hz=48000.0, mic_jitter_us=20,
                         light_mean=4000, light_rms=5.0, light_hz=40000.0, light_jitter_us=20, lost=0)
@@ -99,9 +122,10 @@ class FakeKodi:
             s.now = next(c for c in s.man["clips"] if c["file"] == f)
             ms = s.late[s.now["key"]] - s.delay_ms() + s.rng.gauss(0, s.jit.get(s.now["key"], 1))
             for t, d in events(ms, s.now["truth_ms"], rng=s.rng):
-                s.stick.q.put({"ev": "flash", "t_us": t * 1e6}); s.stick.q.put({"ev": "delay", "ms": d})
+                s.stick.q.put({"ev": "flash", "t_us": t * 1e6, "level": s.level}); s.stick.q.put({"ev": "delay", "ms": d})
     def playing(s): return [{"playerid": 1}] if s.now else []
-    film = None
+    film, level = None, 200
+    def file(s): return "/x/" + s.now["file"] if s.now else None
     def stop_only(s, path):
         if s.film: raise SystemExit("film")
         assert path.endswith(s.now["file"]); s.now = None
@@ -110,7 +134,7 @@ class FakeKodi:
 
 
 def args(**k):
-    return types.SimpleNamespace(**{**dict(only=None, seat_m=0.0, clip_dir="/x", kodi="127.0.0.1:8080", ssh=None), **k})
+    return types.SimpleNamespace(**{**dict(only=None, quick=False, seat_m=0.0, clip_dir="/x", kodi="127.0.0.1:8080", ssh=None), **k})
 
 
 class Whole(unittest.TestCase):
@@ -148,26 +172,120 @@ class Whole(unittest.TestCase):
         self.assertEqual(n["01 DV TrueHD Atmos 7.1"], L.MIN_PLAYS)
         self.assertGreater(n["07 HDR10 DTS-HD MA 7.1"], L.MIN_PLAYS)
 
-    def test_unstable_format_is_flagged_and_never_saved(self):
+    def test_varying_format_gets_its_middle(self):
         k = self.kodi(); n = {}; real = L.play_once
         def play(kodi, stick, clip, *a):          # clip 09: only its third play is 45 ms later
             r = real(kodi, stick, clip, *a); n[clip["file"]] = n.get(clip["file"], 0) + 1
             if clip["file"].startswith("09") and n[clip["file"]] == 3: r["ms"] += 45
             return r
-        self.late["sdr|ac3"] = 200                # far off, so a change would normally be proposed
+        self.late["sdr|ac3"] = 200
         with mock.patch.object(L, "play_once", play):
             path, _ = L.test(args(), self.stick, k, self.man)
         rep = {o["key"]: o for o in json.loads(path.read_text())["profiles"]}
         bad = rep["sdr|all|ac3|all|all"]
         self.assertTrue(bad["unstable"])
         self.assertGreater(bad["latest_ms"] - bad["earliest_ms"], 40)
-        self.assertEqual(bad["proposed_ms"], bad["current_ms"])
-        self.assertEqual(n["09 SDR AC3 5.1.mkv"], L.MAX_PLAYS)
+        self.assertEqual(bad["proposed_ms"], 200)
+        self.assertLess(n["09 SDR AC3 5.1.mkv"], L.MAX_PLAYS)  # more plays cannot make it steady again
         self.assertEqual([o["key"] for o in rep.values() if o["unstable"]], [bad["key"]])
-        self.assertIn("1 unstable", self.stick.shown[-1][2])
+        self.assertIn("1 vary", self.stick.shown[-1][2])
         L.apply(args(), k, path)
         saved = json.loads((self.d / "offsets.json").read_text())["profiles"]
-        self.assertEqual(saved[bad["key"]]["delay_ms"], 75)
+        self.assertEqual(saved[bad["key"]]["delay_ms"], 200)
+
+    def run_with(self, fault, k=None):
+        """The whole test with a fault injected: fault(play number) may raise."""
+        n, real, k = [0], L.play_once, k or self.kodi()
+        def play(*a):
+            n[0] += 1; fault(n[0]); return real(*a)
+        with mock.patch.object(L, "play_once", play):
+            return L.test(args(), self.stick, k, self.man)
+
+    def test_early_end_keeps_results(self):
+        for exc in (SystemExit("film"), KeyboardInterrupt(), L.Unplugged("gone")):
+            for f in self.d.glob("report-*"): f.unlink()
+            def fault(i):
+                if i == 44: raise exc
+            with self.assertRaises(type(exc)): self.run_with(fault)
+            rep = json.loads(next(self.d.glob("report-*.json")).read_text())
+            self.assertFalse(rep["complete"])
+            self.assertEqual(sum(len(c["plays"]) for o in rep["profiles"] for c in o["clips"]), 43)
+
+    def test_early_end_proposes_nothing_from_few_plays(self):
+        self.late = {c: 300 for c in self.late}
+        def fault(i):
+            if i == 20: raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt): self.run_with(fault)
+        rep = json.loads(next(self.d.glob("report-*.json")).read_text())
+        for o in rep["profiles"]:
+            if not o["enough_plays"]: self.assertEqual(o["proposed_ms"], o["current_ms"])
+        self.assertTrue(any(not o["enough_plays"] for o in rep["profiles"]))
+
+    def test_one_network_error_costs_one_play(self):
+        def fault(i):
+            if i == 10: raise urllib.error.URLError("timed out")
+        path, _ = self.run_with(fault)
+        rep = json.loads(path.read_text())
+        self.assertTrue(rep["complete"]); self.assertEqual(sum(map(len, rep["errors"].values())), 1)
+
+    def test_clip_ending_while_it_is_stopped(self):
+        def fault(i):
+            if i == 10: [][0]                                 # no player left between two questions to Kodi
+        path, _ = self.run_with(fault)
+        self.assertTrue(json.loads(path.read_text())["complete"])
+
+    def test_dead_kodi_ends_the_test(self):
+        n = []
+        def fault(i): n.append(i); raise urllib.error.URLError("timed out")
+        with self.assertRaises(SystemExit): self.run_with(fault)
+        self.assertEqual(len(n), 3)
+
+    def test_quick_gives_the_same_offsets(self):
+        k = self.kodi(); path, _ = L.test(args(quick=True), self.stick, k, self.man)
+        for o in json.loads(path.read_text())["profiles"]:
+            h, _, c, *_ = o["key"].split("|")
+            self.assertLess(abs(self.late[f"{h}|{c}"] - o["proposed_ms"]), 12.5 + 3)
+            for x in o["clips"]:
+                for p in x["plays"]: self.assertEqual(p["of"], L.QUICK_READINGS - L.SETTLE_READINGS)
+
+    def test_flash_strength_is_reported(self):
+        k = self.kodi(); k.level = 9; path, _ = L.test(args(), self.stick, k, self.man)
+        self.assertEqual(json.loads(path.read_text())["profiles"][0]["clips"][0]["plays"][0]["flash"], 9)
+        self.assertTrue(any("WEAK FLASH" in str(c) for c in print.call_args_list))
+
+    def test_own_leftover_clip_is_stopped_but_a_film_is_not(self):
+        c = self.man["clips"][0]; k = self.kodi(); k.now = self.man["clips"][1]
+        self.assertIn("ms", L.play_once(k, self.stick, c, self.man, "/x", 75))
+        for film in ("/films/a.mkv", ""):                     # Kodi gives no path for some streams
+            k = self.kodi(); k.now = c; k.file = lambda: film; k.calls.clear()
+            with self.assertRaises(SystemExit): L.play_once(k, self.stick, c, self.man, "/x", 75)
+            self.assertNotIn("Player.Open", k.calls)
+
+    def button(self, test):
+        """Hands-free mode: two presses, then Ctrl+C."""
+        presses = iter([1, 2])
+        def wait(ev, t):
+            if next(presses, None) is None: raise KeyboardInterrupt
+            return {"ev": "button", "press": "short"}
+        self.stick.wait = wait
+        with mock.patch.object(L, "Stick", lambda p: self.stick), mock.patch.object(L, "test", test), \
+             mock.patch.object(sys, "argv", ["lipsync.py", "button", "--clip-dir", "/x", "--manifest", str(ROOT / "runner/manifest.json")]): L.main()
+
+    def test_button_mode_survives_a_kodi_error(self):
+        n = []
+        def test(*a): n.append(1); raise urllib.error.URLError("timed out")
+        with self.assertRaises(KeyboardInterrupt): self.button(test)
+        self.assertEqual(len(n), 2)
+
+    def test_button_mode_ends_when_the_stick_is_gone(self):
+        def test(*a): raise L.Unplugged("gone")
+        with self.assertRaises(L.Unplugged): self.button(test)
+
+    def test_unplugged_is_never_missed(self):
+        s = L.Stick.__new__(L.Stick); s.q = queue.Queue(); s.gone = False; s._write = mock.Mock(side_effect=OSError)
+        with self.assertRaises(L.Unplugged): s.ask("stop", "stopped", 1)
+        s._write = mock.Mock()                                # stays known, also if the message was already read
+        with self.assertRaises(L.Unplugged): s.ask("stop", "stopped", 1)
 
     def test_bad_sensor_plays_nothing(self):
         self.stick.ok = False; k = self.kodi()

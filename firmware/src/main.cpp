@@ -188,8 +188,10 @@ static void worker(void*) {
     }
     if (measuring_base && esp_timer_get_time() >= base_until) {
       base_until = 0;
+      base.mic_noise = mic.noise();
       // The speaker copy is digital silence, the microphone never is.
       if (base.mic.max - base.mic.min < 2 && base.ref.max - base.ref.min >= 2) {
+        base.mic_noise = spk.noise();  // that detector listened to the real microphone
         mic_slot = 1 - mic_slot;
         Baseline x = base.mic; base.mic = base.ref; base.ref = x;
         mic_next = UINT64_MAX;
@@ -199,7 +201,6 @@ static void worker(void*) {
       base.light_hz = light_clock.hz();
       base.mic_jitter = mic_clock.jitter_us();
       base.light_jitter = light_clock.jitter_us();
-      base.mic_noise = mic.noise();
       base.lost = g_mic.lost + g_light.lost - base.lost;
       g_base = base;
       xSemaphoreGive(g_base_done);
@@ -211,9 +212,10 @@ static void worker(void*) {
 static bool codec_write(uint8_t reg, uint8_t v) { return M5.In_I2C.writeRegister8(kCodec, reg, v, 100000); }
 
 static bool codec_init() {
+  codec_write(0x44, 0x08);  // the first write can be lost: Espressif sends it twice, so its result does not count
   // Slave, clocked from MCLK = 256 * 48 kHz, 16 bit I2S, analog mic, automatic gain off.
   static const uint8_t setup[][2] = {
-      {0x44, 0x08}, {0x44, 0x08},               // first write can be lost: Espressif sends it twice
+      {0x44, 0x08},
       {0x00, 0x1F}, {0xFF, 20}, {0x00, 0x00}, {0x00, 0x80},
       {0x01, 0x3F}, {0x02, 0x00}, {0x03, 0x10}, {0x04, 0x10}, {0x05, 0x00}, {0x06, 0x03}, {0x07, 0x00}, {0x08, 0xFF},
       {0x09, 0x0C}, {0x0A, 0x0C},               // 16 bit
@@ -228,6 +230,12 @@ static bool codec_init() {
   for (auto& r : setup) {
     if (r[0] == 0xFF) vTaskDelay(pdMS_TO_TICKS(r[1]));
     else ok &= codec_write(r[0], r[1]);
+  }
+  // The microphone starts only if 0x0D is written after the audio clock has run for about 25 ms; an earlier
+  // write is ignored without an error. M5Unified repeats it at 30, 60 and 90 ms for the same chip.
+  for (int i = 0; i < 3; i++) {
+    vTaskDelay(pdMS_TO_TICKS(30));
+    ok &= codec_write(0x0D, 0x01);
   }
   return ok && M5.In_I2C.readRegister8(kCodec, 0x44, 100000) == 0x58;
 }
@@ -336,16 +344,30 @@ static float light_mean_with(gpio_pull_mode_t p) {
   return s / kLightBlock;
 }
 
-static bool baseline(bool codec_ok) {
+static bool measure_baseline(BaselineResult* r) {
+  xSemaphoreTake(g_base_done, 0);  // forget an answer that came too late
+  __atomic_store_n(&g_request, uint32_t(kReqBaseline), __ATOMIC_RELEASE);
+  const bool got = xSemaphoreTake(g_base_done, pdMS_TO_TICKS(kBaselineSeconds * 1000 + 2000)) == pdTRUE;
+  *r = got ? g_base : BaselineResult{};
+  return got;
+}
+
+static bool g_codec_ok = false;
+
+static bool baseline() {
   show("Sensor check", "quiet...", "3 seconds, keep still", TFT_YELLOW);
   const float up = light_mean_with(GPIO_PULLUP_ONLY), down = light_mean_with(GPIO_PULLDOWN_ONLY);
   // Stay on pull-down: with the board's own 10 k pull-up it lowers the dark level from 3.3 V, which
   // this ADC cannot read, to about 2.7 V. Otherwise a dim flash would vanish above the range.
   vTaskDelay(pdMS_TO_TICKS(100));
-  __atomic_store_n(&g_request, uint32_t(kReqBaseline), __ATOMIC_RELEASE);
-  const bool got = xSemaphoreTake(g_base_done, pdMS_TO_TICKS(kBaselineSeconds * 1000 + 2000)) == pdTRUE;
-  const BaselineResult r = got ? g_base : BaselineResult{};
-  const char* mic = !codec_ok ? "codec not answering"
+  BaselineResult r;
+  bool got = measure_baseline(&r);
+  if (!g_codec_ok || (got && r.mic.max - r.mic.min < 2)) {  // dead microphone: set the codec up once more
+    g_codec_ok = codec_init();
+    vTaskDelay(pdMS_TO_TICKS(1500));                        // its analog part needs about a second
+    got = measure_baseline(&r);
+  }
+  const char* mic = !g_codec_ok ? "codec not answering"
                   : !got || r.mic.n < uint32_t(kMicHz) * 2 ? "no data"
                   : r.mic.max - r.mic.min < 2 ? "dead signal"
                   : fabs(r.mic_hz / kMicHz - 1) > 0.005 ? "wrong sample rate"
@@ -475,13 +497,13 @@ static void on_event(const Event& e) {
   }
 }
 
-static void on_command(char* c, bool codec_ok) {
+static void on_command(char* c) {
   char* arg = strchr(c, ' ');
   if (arg) *arg++ = 0;
   if (!strcmp(c, "ping")) {
     out("{\"ev\":\"pong\",\"app\":\"lipsync-stick\",\"version\":1,\"calibrated\":%s,\"correction_ms\":%.3f}\n", g_cal.done ? "true" : "false", corrected(0));
   } else if (!strcmp(c, "baseline")) {
-    baseline(codec_ok);
+    baseline();
   } else if (!strcmp(c, "calibrate")) {
     self_calibrate();
   } else if (!strcmp(c, "run")) {
@@ -510,6 +532,7 @@ extern "C" void app_main() {
   cfg.internal_mic = false;  // this program drives the codec itself
   cfg.internal_spk = false;
   cfg.internal_imu = false;
+  cfg.output_power = false;  // no 5 V on the connector the light sensor is wired to
   M5.begin(cfg);
   M5.Display.setRotation(1);
   M5.Display.setBrightness(80);
@@ -523,11 +546,11 @@ extern "C" void app_main() {
   streams_init();
   ESP_ERROR_CHECK(i2s_channel_enable(g_tx));
   ESP_ERROR_CHECK(i2s_channel_enable(g_rx));
-  const bool codec_ok = codec_init();  // needs MCLK running
+  g_codec_ok = codec_init();           // needs MCLK running
   amplifier(false);
   ESP_ERROR_CHECK(adc_continuous_start(g_adc));
   vTaskDelay(pdMS_TO_TICKS(2500));     // let the sample clocks learn their rates
-  baseline(codec_ok);
+  baseline();
 
   char line[128];
   size_t len = 0;
@@ -538,7 +561,7 @@ extern "C" void app_main() {
     while (usb_serial_jtag_read_bytes(&ch, 1, 0) == 1) {
       if (ch == '\n' || ch == '\r') {
         line[len] = 0;
-        if (len) on_command(line, codec_ok);
+        if (len) on_command(line);
         len = 0;
       } else if (len < sizeof line - 1) {
         line[len++] = char(ch);

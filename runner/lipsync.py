@@ -3,14 +3,14 @@
 
   lipsync.py check                 sensors and clips only, plays nothing
   lipsync.py calibrate             the stick measures its own delays (once)
-  lipsync.py test [--only 01,03]   measure every clip and write a report
+  lipsync.py test [--only 01,03]   measure every clip and write a report (--quick: shorter plays)
   lipsync.py apply REPORT          save that report's offsets (asks first)
   lipsync.py button                wait for the stick's button, then test; hold it to approve
 
 Runs on the Kodi box itself or on a computer. Standard library only (pyserial on Windows).
 See README.md for the options.
 """
-import argparse, base64, glob, json, math, os, pathlib, queue, random, statistics as st, subprocess, sys, threading, time, urllib.request
+import argparse, base64, glob, http.client, json, math, os, pathlib, queue, random, statistics as st, subprocess, sys, threading, time, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 ADDON = "script.audiooffsetmanager.evolved"
@@ -19,8 +19,13 @@ OFFSETS = KODI_HOME / f"userdata/addon_data/{ADDON}/offsets.json"
 STEP = 25                       # Kodi moves audio in 25 ms steps
 SETTLE_READINGS = 2             # Kodi and the soundbar may still be settling: skip these first readings
 MIN_PLAYS, MAX_PLAYS = 3, 7
+VARIES_PLAYS = 5                # at least this many when a format varies: three plays can agree by luck
 TARGET_SE = 4.0                 # stop repeating once the average is this certain (ms)
-UNSTABLE_MS = 25                # plays of one format further apart than this: no single offset is right, so propose none
+UNSTABLE_MS = 25                # plays of one format further apart than this: the middle is proposed, and the report says VARIES
+MOVED_MS = 10                   # the delay changed by more than this during one play
+QUICK_READINGS = 7              # --quick ends a play after this many readings, if the last five agree
+WEAK_FLASH = 15                 # ADC steps (of 4095); the stick needs about 7
+KODI_ERRORS = (OSError, RuntimeError, ValueError, LookupError, http.client.HTTPException, subprocess.SubprocessError)
 SOUND_M_PER_S = 343.0
 
 
@@ -49,11 +54,12 @@ def on_grid(events, p):
     return [(s - best[0][0], ms) for s, ms in best] if best else []
 
 
-def play_result(events, truth, fps, period):
+def play_result(events, truth, fps, period, cut_short=False):
     """One playback -> its delay (ms, + = sound late) without the clip's own offset.
 
     events: (stick time of the flash in s, delay in ms). The gap between flashes says which
-    beep each one is, so a missed reading does not shift the others."""
+    beep each one is, so a missed reading does not shift the others. cut_short: the play was ended
+    on purpose, so the readings start at the first beep."""
     g = on_grid(events, period * fps[1] / fps[0])
     if len(g) < 5:
         return None
@@ -61,13 +67,26 @@ def play_result(events, truth, fps, period):
         return {"error": "flashes not evenly spaced (playback stuttered?)"}
     # If the first or last readings are missing, several places fit. The truth differs by only
     # 0.5 ms per place, so take the middle one.
-    shift = (len(truth) - g[-1][0]) // 2
+    shift = 0 if cut_short else (len(truth) - g[-1][0]) // 2
     d = [ms - truth[s + shift] for s, ms in g]
     if len(d) - SETTLE_READINGS >= 5:
         d = d[SETTLE_READINGS:]
     m, spread, kept = robust(d)
-    drift = st.median(kept[-3:]) - st.median(kept[:3])
-    return {"ms": round(m, 2), "spread": round(spread, 2), "n": len(kept), "of": len(truth), "drift": round(drift, 2)}
+    # Look for movement in all readings: after a jump, the ones robust() drops are the interesting ones.
+    first, last = st.median(d[:3]), st.median(d[-3:])
+    moved = abs(last - first) > MOVED_MS or len(kept) < 0.7 * len(d)
+    if moved:                             # a film goes on with the delay it ended on, not the one it started with
+        m = last
+    return {"ms": round(m, 2), "spread": round(spread, 2), "n": len(kept), "of": len(d), "drift": round(last - first, 2), "moved": moved}
+
+
+def settled(events, truth, period_s):
+    """--quick: enough readings, and the last five agree."""
+    g = on_grid(events, period_s)
+    if len(g) < QUICK_READINGS or g[-1][0] >= len(truth):
+        return False
+    d = [ms - truth[s] for s, ms in g[-5:]]
+    return max(d) - min(d) < 3
 
 
 def combine(plays):
@@ -99,10 +118,15 @@ def propose(current, late_ms):
 
 
 # ---------- the stick ----------
+class Unplugged(SystemExit):
+    pass
+
+
 class Stick:
     def __init__(self, port=None):
         port = port or self.find()
         self.q = queue.Queue()
+        self.gone = False
         if os.name == "nt":
             import serial
             s = serial.Serial(port, 115200, timeout=0.2)
@@ -116,7 +140,7 @@ class Stick:
             termios.tcsetattr(fd, termios.TCSANOW, a)
             self._read, self._write = (lambda: os.read(fd, 4096)), (lambda b: os.write(fd, b))
         threading.Thread(target=self._pump, daemon=True).start()
-        for _ in range(12):               # it may be starting up
+        for _ in range(20):               # it may be starting up
             self.send("ping")
             if self.wait("pong", 1.0):
                 return
@@ -139,6 +163,7 @@ class Stick:
             try:
                 buf += self._read()
             except OSError:
+                self.gone = True
                 self.q.put({"ev": "unplugged"})
                 return
             *lines, buf = buf.split(b"\n")
@@ -149,7 +174,12 @@ class Stick:
                     pass                  # boot messages
 
     def send(self, cmd):
-        self._write((cmd + "\n").encode())
+        try:
+            self._write((cmd + "\n").encode())
+        except OSError:
+            self.gone = True
+        if self.gone:
+            raise Unplugged("The stick was unplugged.")
 
     def wait(self, ev, timeout):
         end = time.monotonic() + timeout
@@ -159,7 +189,7 @@ class Stick:
             except queue.Empty:
                 return None
             if e.get("ev") == "unplugged":
-                raise SystemExit("The stick was unplugged.")
+                raise Unplugged("The stick was unplugged.")
             if e.get("ev") == ev:
                 return e
 
@@ -224,28 +254,36 @@ BASE = {"truehd_atmos": "truehd", "eac3_ddp_atmos": "eac3", "dtshd_ma_x": "dtshd
 
 
 # ---------- the test ----------
-def play_once(kodi, stick, clip, man, clip_dir, expected):
+def play_once(kodi, stick, clip, man, clip_dir, expected, quick=False):
     """Plays one clip at its saved offset. The whole measurement is made on the stick."""
-    stick.ask(f"run {clip['file'][3:-4]}", "running", 5)
     path = f"{clip_dir}/{clip['file']}"
     if kodi.playing():
-        raise SystemExit("Someone started something in Kodi. Test ended; it keeps playing.")
-    kodi("Player.Open", item={"file": path})
+        now = kodi.file()
+        if now is not None and now not in [f"{clip_dir}/{c['file']}" for c in man["clips"]]:
+            raise SystemExit("Someone started something in Kodi. Test ended; it keeps playing.")
+        if now:                           # our own clip, left over after a network error
+            kodi.stop_only(now)
+    stick.ask(f"run {clip['file'][3:-4]}", "running", 5)
     end = time.monotonic() + man["duration_s"] + 20
     flashes, got, facts, started = [], [], None, None
+    levels, beeps, cut_short = [], 0, False
     period = man["period_frames"] * man["fps"][1] / man["fps"][0]
     try:
+        kodi("Player.Open", item={"file": path})
         while time.monotonic() < end:
             try:
                 e = stick.q.get(timeout=0.5)
             except queue.Empty:
                 e = {}
             if e.get("ev") == "unplugged":
-                raise SystemExit("The stick was unplugged.")
+                raise Unplugged("The stick was unplugged.")
             if e.get("ev") == "flash":
                 flashes.append(e["t_us"] / 1e6)
+                flash_level = e.get("level", 0)
+            beeps += e.get("ev") == "beep"
             if e.get("ev") == "delay" and flashes:
                 got.append((flashes[-1], e["ms"]))
+                levels.append(flash_level)
             if facts is None and got:         # playback is up: check it is the format we think
                 facts = (*kodi.codec(), kodi.delay_ms())
             if started is None and kodi.playing():
@@ -254,11 +292,16 @@ def play_once(kodi, stick, clip, man, clip_dir, expected):
                 break
             if len(got) >= man["events"] and len(on_grid(got, period)) >= man["events"]:
                 break
+            if quick and settled(got, clip["truth_ms"], period):
+                cut_short = True
+                break
     finally:
-        kodi.stop_only(path)
-        stick.ask("stop", "stopped", 5)
+        try:
+            kodi.stop_only(path)
+        finally:
+            stick.ask("stop", "stopped", 5)
     if facts is None:
-        return {"error": f"no readings ({len(flashes)} flashes seen)"}
+        return {"error": f"no readings ({len(flashes)} flashes seen, {beeps} beeps heard)"}
     codec, hdr, passthrough, delay = facts
     want_hdr, want_codec = clip_key(clip).split("|")
     if BASE.get(codec, codec) != want_codec or hdr.replace(" ", "") != want_hdr:
@@ -267,7 +310,10 @@ def play_once(kodi, stick, clip, man, clip_dir, expected):
         return {"error": "Kodi decoded the sound itself (no passthrough)"}
     if delay != expected:
         return {"error": f"Kodi used {delay} ms, profile says {expected} ms"}
-    return play_result(got, clip["truth_ms"], man["fps"], man["period_frames"])
+    r = play_result(got, clip["truth_ms"], man["fps"], man["period_frames"], cut_short)
+    if r and "error" not in r:
+        r["flash"] = round(st.median(levels))
+    return r
 
 
 def is_local(host):
@@ -299,7 +345,7 @@ def key_of(clip):
 
 
 def check(stick):
-    b = stick.ask("baseline", "baseline", 12)
+    b = stick.ask("baseline", "baseline", 20)     # the stick may set up its microphone again and repeat
     print(f"Microphone: {b['mic']}  (noise {b['mic_noise']}, {b['mic_hz']:.1f} Hz, timing jitter {b['mic_jitter_us']:.0f} us)")
     print(f"Light:      {b['light']}  (level {b['light_mean']:.0f}, noise {b['light_rms']}, {b['light_hz']:.1f} Hz, timing jitter {b['light_jitter_us']:.0f} us)")
     if b["lost"]:
@@ -322,66 +368,101 @@ def test(args, stick, kodi, man):
     errors = {c["file"]: [] for c in clips}
     seat = args.seat_m / SOUND_M_PER_S * 1000
     began = time.monotonic()
+    path = HERE / f"report-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    of_key = lambda key: [p for c in clips if key_of(c) == key for p in plays[c["file"]]]
+    done = lambda c: len(plays[c["file"]]) >= MIN_PLAYS or len(errors[c["file"]]) >= 3
+
+    def save(after=None):
+        """Written after every play, so a test that ends early keeps what it measured."""
+        out = profiles(clips, plays, prof, done)
+        rep = {"when": time.strftime("%Y-%m-%d %H:%M:%S"), "complete": after is not None, "seat_extra_m": args.seat_m, "quick": args.quick,
+               "minutes": round((time.monotonic() - began) / 60, 1), "baseline_before": b, "baseline_after": after,
+               "errors": {k: v for k, v in errors.items() if v}, "profiles": out}
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rep, indent=1))
+        os.replace(tmp, path)
+        return out
+
     # Rounds in shuffled order: consecutive plays of one format could share the same lucky or
     # unlucky start, and slow changes in the TV or soundbar would hit one format only.
-    of_key = lambda key: [p for c in clips if key_of(c) == key for p in plays[c["file"]]]
-    for rnd in range(MAX_PLAYS):
-        todo = [c for c in clips if len(errors[c["file"]]) < 3 and
-                (len(plays[c["file"]]) < MIN_PLAYS or combine(plays[c["file"]])[1] > TARGET_SE or unstable(of_key(key_of(c))))]
-        if not todo:
-            break
-        random.shuffle(todo)
-        for c in todo:
-            f = c["file"]
-            r = play_once(kodi, stick, c, man, args.clip_dir, current[f]) or {"error": "too few readings"}
-            if "error" in r:
-                errors[f].append(r["error"])
-                print(f"  round {rnd + 1}  {f[:-4]:28s} SKIPPED: {r['error']}")
-            else:
-                r["ms"] = round(r["ms"] + seat, 2)
-                plays[f].append(r)
-                print(f"  round {rnd + 1}  {f[:-4]:28s} {r['ms']:+7.1f} ms  (spread {r['spread']}, {r['n']}/{r['of']} readings, drift {r['drift']:+.1f})")
-    after = check(stick)
-    # One saved offset can serve several clips (5.1 and 7.1): weigh them by the manifest's optional
-    # "weight", for example how many films you own with each.
-    rows = {}
-    for c in clips:
-        if plays[c["file"]]:
-            m, se, rng = combine(plays[c["file"]])
-            rows.setdefault(key_of(c), []).append({"clip": c["file"][:-4], "weight": c.get("weight", 1), "late_ms": round(m, 1), "sure_within_ms": round(se, 1),
-                                                   "play_to_play_ms": round(rng, 1), "plays": plays[c["file"]]})
-    out = []
-    for key, rs in rows.items():
-        late = sum(r["late_ms"] * r["weight"] for r in rs) / sum(r["weight"] for r in rs)
-        cur = prof.get(key, {}).get("delay_ms", 0)
-        new = propose(cur, late)
-        # Do not flip between two equally good steps because of measurement noise.
-        se = max(r["sure_within_ms"] for r in rs)
-        gain = abs(late) - abs(late - (new - cur))
-        if new != cur and gain < max(3.0, se):
-            new = cur
-        lo, hi = play_range(of_key(key))
-        shaky = unstable(of_key(key))
-        if shaky:                         # the person decides; apply() skips it because nothing changes
-            new = cur
-        out.append({"key": key, "current_ms": cur, "late_ms": round(late, 1), "proposed_ms": new, "left_ms": round(late - (new - cur), 1),
-                    "unstable": shaky, "earliest_ms": round(lo, 1), "latest_ms": round(hi, 1), "clips": rs})
-    rep = {"when": time.strftime("%Y-%m-%d %H:%M:%S"), "seat_extra_m": args.seat_m, "minutes": round((time.monotonic() - began) / 60, 1),
-           "baseline_before": b, "baseline_after": after, "errors": {k: v for k, v in errors.items() if v}, "profiles": out}
-    path = HERE / f"report-{time.strftime('%Y%m%d-%H%M%S')}.json"
-    path.write_text(json.dumps(rep, indent=1))
+    try:
+        failed = 0
+        for rnd in range(MAX_PLAYS):
+            todo = [c for c in clips if len(errors[c["file"]]) < 3 and
+                    (len(plays[c["file"]]) < MIN_PLAYS or combine(plays[c["file"]])[1] > TARGET_SE or
+                     (len(plays[c["file"]]) < VARIES_PLAYS and unstable(of_key(key_of(c)))))]
+            if not todo:
+                break
+            random.shuffle(todo)
+            for c in todo:
+                f = c["file"]
+                try:
+                    r = play_once(kodi, stick, c, man, args.clip_dir, current[f], args.quick) or {"error": "too few readings"}
+                    failed = 0
+                except KODI_ERRORS as x:      # a network blip costs one play, not the whole test
+                    r, failed = {"error": f"Kodi: {x}"}, failed + 1
+                if "error" in r:
+                    errors[f].append(r["error"])
+                    print(f"  round {rnd + 1}  {f[:-4]:28s} SKIPPED: {r['error']}")
+                else:
+                    r["ms"] = round(r["ms"] + seat, 2)
+                    plays[f].append(r)
+                    note = f"  MOVED during the clip ({r['drift']:+.0f} ms), using its end" if r["moved"] else ""
+                    note += "  WEAK FLASH: move the light sensor closer" if r["flash"] < WEAK_FLASH else ""
+                    print(f"  round {rnd + 1}  {f[:-4]:28s} {r['ms']:+7.1f} ms  (spread {r['spread']}, {r['n']}/{r['of']} readings, flash {r['flash']}){note}")
+                save()
+                if failed >= 3:
+                    raise SystemExit("Kodi failed three times in a row. Test ended.")
+        after = check(stick)
+    except BaseException:
+        if path.exists():
+            print(f"\nTest ended early. Results so far: {path}")
+        raise
+    out = save(after)
     print(f"\n{'Profile':34s} {'now':>5s} {'late':>7s} {'new':>5s} {'left':>7s}")
     for o in out:
-        note = f"   UNSTABLE: plays from {o['earliest_ms']:+.1f} to {o['latest_ms']:+.1f} ms, no change proposed" if o["unstable"] else ""
+        note = f"   VARIES: plays from {o['earliest_ms']:+.1f} to {o['latest_ms']:+.1f} ms" if o["unstable"] else ""
+        note += f"   {o['moved_plays']} play(s) moved during the clip" if o["moved_plays"] else ""
+        note += "" if o["enough_plays"] else "   too few plays, no change proposed"
         print(f"{o['key']:34s} {o['current_ms']:5d} {o['late_ms']:+7.1f} {o['proposed_ms']:5d} {o['left_ms']:+7.1f}{note}")
     changes = sum(o["proposed_ms"] != o["current_ms"] for o in out)
     shaky = sum(o["unstable"] for o in out)
-    small = "hold button to approve" if changes else "nothing to do"
+    small = "hold to approve" if changes else "nothing to do"
     if shaky:
-        small = f"{shaky} unstable" + (", hold to approve" if changes else ", see report")
+        small = f"{shaky} vary, {small}"
     stick.show("Test done", f"{changes} change{'s' * (changes != 1)}", small)
-    print(f"\n{changes} change(s) proposed, {shaky} unstable format(s) left alone. Nothing saved yet. Report: {path}")
+    print(f"\n{changes} change(s) proposed, {shaky} format(s) vary from play to play. Nothing saved yet. Report: {path}")
     return path, changes
+
+
+def profiles(clips, plays, prof, done):
+    """Measurements so far -> one row per saved offset, with the proposed value."""
+    # One saved offset can serve several clips (5.1 and 7.1): weigh them by the manifest's optional
+    # "weight", for example how many films you own with each.
+    rows, ready = {}, {}
+    for c in clips:
+        ready[key_of(c)] = ready.get(key_of(c), True) and done(c)
+        if plays[c["file"]]:
+            m, se, rng = combine(plays[c["file"]])
+            rows.setdefault(key_of(c), []).append({"clip": c["file"][:-4], "weight": c.get("weight", 1), "late_ms": round(m, 1),
+                                                   "sure_within_ms": round(se, 1) if math.isfinite(se) else None,
+                                                   "play_to_play_ms": round(rng, 1), "plays": plays[c["file"]]})
+    out = []
+    for key, rs in rows.items():
+        every = [p for r in rs for p in r["plays"]]
+        late = sum(r["late_ms"] * r["weight"] for r in rs) / sum(r["weight"] for r in rs)
+        cur = prof.get(key, {}).get("delay_ms", 0)
+        new = propose(cur, late)
+        enough = ready[key] and len(every) >= MIN_PLAYS and all(r["sure_within_ms"] is not None for r in rs)
+        # Do not flip between two equally good steps because of measurement noise.
+        gain = abs(late) - abs(late - (new - cur))
+        if new != cur and (not enough or gain < max(3.0, *(r["sure_within_ms"] for r in rs))):
+            new = cur
+        lo, hi = play_range(every)
+        out.append({"key": key, "current_ms": cur, "late_ms": round(late, 1), "proposed_ms": new, "left_ms": round(late - (new - cur), 1),
+                    "unstable": unstable(every), "earliest_ms": round(lo, 1), "latest_ms": round(hi, 1),
+                    "moved_plays": sum(p["moved"] for p in every), "enough_plays": enough, "clips": rs})
+    return out
 
 
 def apply(args, kodi, path):
@@ -432,6 +513,7 @@ def main():
     ap.add_argument("--manifest", default=str(HERE / "manifest.json"))
     ap.add_argument("--only", help="clip numbers, for example 01,03")
     ap.add_argument("--seat-m", type=float, default=0.0, help="how much farther the seat is from the soundbar than the stick (metres)")
+    ap.add_argument("--quick", action="store_true", help="end each play after 7 steady beeps: faster, but misses a change later in the clip")
     ap.add_argument("--yes", action="store_true", help="apply without asking")
     a = ap.parse_args()
     password = os.environ.get("KODI_PASSWORD", "")
@@ -465,9 +547,11 @@ def main():
             continue
         try:
             path, changes = test(a, stick, kodi, man)
-        except SystemExit as x:
+        except Unplugged:
+            raise
+        except (SystemExit, *KODI_ERRORS) as x:
             print(x)
-            stick.show("Not started", "check", str(x)[:28])
+            stick.show("Test ended", "check", str(x)[:28])
             continue
         if changes:
             e = stick.wait("button", 600)
@@ -475,7 +559,7 @@ def main():
                 try:
                     apply(a, kodi, path)
                     stick.show("Offsets", "saved", "press to test again")
-                except SystemExit as x:
+                except (SystemExit, *KODI_ERRORS) as x:
                     print(x)
                     stick.show("Offsets", "not saved", str(x)[:28])
             else:
