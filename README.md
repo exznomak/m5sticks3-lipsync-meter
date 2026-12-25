@@ -32,7 +32,7 @@ You also need:
 
 ## 1. Wire the sensor
 
-Unplug the USB cable first. The socket is on top of the stick. The pin numbers are in the [PinMap](https://docs.m5stack.com/en/core/StickS3) under "Hat2-Bus".
+Unplug the USB cable first. The stick also has a battery, so turn it off too: press the power button twice quickly. The socket is on top of the stick. The pin numbers are in the [PinMap](https://docs.m5stack.com/en/core/StickS3) under "Hat2-Bus".
 
 | Sensor board | Stick, Hat2-Bus |
 |---|---|
@@ -53,7 +53,7 @@ Hat2-Bus
  5V_IN  15 | 16  G3
 ```
 
-> **Never connect the sensor to a 5 V pin** (3 or 15) or to `BAT` (11). `AO` could then put more than 3.3 V on `G1` and damage the stick. Check the three wires again before you plug in USB.
+> **Never connect the sensor to a 5 V pin** (3 or 15) or to `BAT` (11). `AO` could then put more than 3.3 V on `G1` and damage the stick. Pin 13 for `VCC` sits right between `BAT` and `5V_IN`, so count the holes twice. Check the three wires again before you turn the stick on or plug in USB.
 
 ## 2. Load the firmware
 
@@ -98,14 +98,18 @@ python lipsync.py calibrate
 
 `check` plays nothing. It says whether the microphone and the light sensor work.
 
-`calibrate` is needed once. The stick measures its own delays: first it beeps to itself, then it asks you to hold the light sensor against its own screen. Do this in a quiet room.
+`calibrate` is needed once. The stick measures its own delays: first it beeps to itself, then it blinks its own screen for the light sensor.
+
+1. Hold the sensor flat against the middle of the stick's screen **before** you start the command.
+2. Keep the sensor still and the room quiet until the stick shows `SAVED`. This takes about 25 seconds.
+3. If the stick shows `FAILED` and the result says `"ok": false`, nothing was saved. Run `calibrate` again.
 
 If the stick is not found, name its port, for example `--port COM5` or `--port /dev/ttyACM0`.
 
 ## 6. Measure
 
-1. Put the light sensor against the TV, halfway up the screen, facing the picture. Shade it from lamps.
-2. Put the stick where its microphone hears the soundbar clearly. Set a normal volume and keep the room quiet.
+1. Put the light sensor against the middle of the TV screen, facing the picture. Hold it with weak tape, such as painter's tape. Glue or strong tape can damage the screen. Shade the sensor from lamps.
+2. Put the stick close to the middle of the soundbar or centre speaker, because the beep comes from the centre channel. The microphone is at the USB end, so point that end at the speaker. The stick must not touch the speaker or hang from the sensor wires. Set a normal volume and keep the room quiet.
 3. Give the password. PowerShell: `$env:KODI_PASSWORD = "your password"`. Linux and macOS: `export KODI_PASSWORD="your password"`.
 4. Start with one clip:
 
@@ -158,6 +162,7 @@ To undo it, disable the add-on, copy the backup over `offsets.json`, and enable 
 | Light: `not connected` | Check the three wires, most of all `AO` to pin 7 |
 | Light: `at zero: wiring, or too bright` | Check `VCC`, and keep strong light off the sensor |
 | Light: `unsteady light, shade the sensor` | A lamp flickers. Shade the sensor or switch the lamp off. |
+| Calibration `FAILED` | Hold the sensor flat on the middle of the stick's screen before you start, keep still and quiet, and run it again |
 | Mic: `room too loud` | Wait for quiet: fan, air conditioner, talking |
 | `WEAK FLASH` | The flash is close to the smallest one the sensor can see. Move the sensor closer, raise the TV brightness, and switch off flickering lamps. |
 | `no readings (0 flashes seen, …)` | The sensor does not see the picture. Move it, or raise the TV brightness. |

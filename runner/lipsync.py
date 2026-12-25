@@ -129,7 +129,9 @@ class Stick:
         self.gone = False
         if os.name == "nt":
             import serial
-            s = serial.Serial(port, 115200, timeout=0.2)
+            s = serial.Serial(None, 115200, timeout=0.2)
+            s.port, s.dtr, s.rts = port, False, False   # otherwise closing the port restarts the stick
+            s.open()
             self._read, self._write = (lambda: s.read(s.in_waiting or 1)), s.write
         else:
             import termios, tty
@@ -137,6 +139,7 @@ class Stick:
             tty.setraw(fd)
             a = termios.tcgetattr(fd)
             a[6][termios.VMIN], a[6][termios.VTIME] = 0, 2
+            a[2] &= ~termios.HUPCL        # otherwise closing the port can restart the stick
             termios.tcsetattr(fd, termios.TCSANOW, a)
             self._read, self._write = (lambda: os.read(fd, 4096)), (lambda b: os.write(fd, b))
         threading.Thread(target=self._pump, daemon=True).start()
