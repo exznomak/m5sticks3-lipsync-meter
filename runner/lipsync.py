@@ -235,10 +235,18 @@ class Kodi:
 
     def stop_only(self, path):
         """Stops our own clip. If someone started a film meanwhile, it is left alone."""
-        now = self.file()
-        if now == path:
-            self("Player.Stop", playerid=self.playing()[0]["playerid"])
-        elif now is not None:
+        p = self.playing()
+        if not p:
+            return
+        try:
+            now = self("Player.GetItem", playerid=p[0]["playerid"], properties=["file"])["item"].get("file", "")
+            if now == path:
+                self("Player.Stop", playerid=p[0]["playerid"])
+        except RuntimeError:
+            now = None                    # the player went away between the two questions
+        if not now and self.file() in (None, path):
+            return                        # the clip ended by itself just now: its readings still count
+        if now != path:
             raise SystemExit("Someone started something else in Kodi. Test ended; it keeps playing.")
 
     def codec(self):

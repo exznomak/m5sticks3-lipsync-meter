@@ -309,6 +309,17 @@ class Whole(unittest.TestCase):
                     with self.assertRaises(SystemExit): k.stop_only("/x/clip.mkv")
             self.assertEqual("Player.Stop" in calls, stopped)
 
+    def test_clip_that_ends_during_the_stop_keeps_its_play(self):
+        for gone in ("empty", "error"):
+            k, asked = L.Kodi("none"), []
+            def call(self, m, **a):
+                asked.append(m)
+                if m == "Player.GetActivePlayers": return [{"playerid": 1}] if asked.count(m) == 1 else []
+                if gone == "error": raise RuntimeError("no player")
+                return {"item": {}}
+            with mock.patch.object(L.Kodi, "__call__", call): k.stop_only("/x/clip.mkv")
+            self.assertNotIn("Player.Stop", asked)
+
     def test_old_report_is_refused(self):
         k = self.kodi(); path, _ = L.test(args(), self.stick, k, self.man)
         d = json.loads((self.d / "offsets.json").read_text())

@@ -73,9 +73,9 @@ The stick then shows "Sensor check" with `PASS` or `CHECK`.
 
 ## 3. Get the clips
 
-Download the 15 clips from [lipsync-test-clips](https://github.com/exznomak/lipsync-test-clips) and put them in a folder that Kodi can play from. That page also explains how to make them yourself.
+Download the 18 clips from [lipsync-test-clips](https://github.com/exznomak/lipsync-test-clips) and put them in a folder that Kodi can play from. That page also explains how to make them yourself.
 
-[`runner/manifest.json`](runner/manifest.json) holds the small delay inside each downloaded clip, and the script subtracts it. If you make your own clips, use the `manifest.json` that the builder writes: add `--manifest path/to/manifest.json`. You may also give a clip a `"weight"` there. It counts when two clips share one offset (5.1 and 7.1).
+[`runner/manifest.json`](runner/manifest.json) holds the small delay inside each downloaded clip, and the script subtracts it. If you make your own clips, use the `manifest.json` that the builder writes: add `--manifest path/to/manifest.json`. You may also give a clip a `"weight"` there. It counts when two clips share one offset (5.1 and 7.1, or TrueHD with and without Atmos).
 
 ## 4. Prepare Kodi
 
